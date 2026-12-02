@@ -16,13 +16,28 @@ const userSchema = new mongoose.Schema({
     required: [true, 'Please provide an email'],
     unique: true,
     lowercase: true,
-    match: [/^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})+$/, 'Please provide a valid email']
+    match: [/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/, 'Please provide a valid email']
   },
   password: {
     type: String,
-    required: [true, 'Please provide a password'],
+    required: [
+      function () {
+        return this.authProvider === 'local';
+      },
+      'Please provide a password'
+    ],
     minlength: 6,
     select: false
+  },
+  authProvider: {
+    type: String,
+    enum: ['local', 'google'],
+    default: 'local'
+  },
+  googleId: {
+    type: String,
+    unique: true,
+    sparse: true
   },
   fullName: {
     type: String,
@@ -138,6 +153,10 @@ const userSchema = new mongoose.Schema({
 
 
 userSchema.pre('save', async function (next) {
+  if (!this.profilePicture) {
+    this.profilePicture = { url: '' };
+  }
+
   if (!this.profilePicture.url || this.profilePicture.url === '') {
     const name = encodeURIComponent(this.fullName);
 
@@ -147,7 +166,7 @@ userSchema.pre('save', async function (next) {
     this.profilePicture.url = `https://ui-avatars.com/api/?name=${name}&size=512&background=${background}&color=fff&bold=true`;
   }
 
-  if (this.isModified('password')) {
+  if (this.isModified('password') && this.password) {
     this.password = await bcrypt.hash(this.password, 10);
   }
 
@@ -156,6 +175,9 @@ userSchema.pre('save', async function (next) {
 
 // Compare password
 userSchema.methods.comparePassword = async function (enteredPassword) {
+  if (!this.password) {
+    return false;
+  }
   return await bcrypt.compare(enteredPassword, this.password);
 };
 

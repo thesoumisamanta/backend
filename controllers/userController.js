@@ -282,26 +282,35 @@ exports.getFollowing = async (req, res) => {
   }
 };
 
-// Change Password
+// Change Password (supports setting an initial password for Google-only accounts)
 exports.changePassword = async (req, res) => {
   try {
     const { oldPassword, newPassword } = req.body;
 
-    if (!oldPassword || !newPassword) {
+    if (!newPassword || newPassword.length < 6) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide both current and new password'
+        message: 'New password must be at least 6 characters long'
       });
     }
 
     const user = await User.findById(req.user.id).select('+password');
 
-    const isMatch = await user.comparePassword(oldPassword);
-    if (!isMatch) {
-      return res.status(400).json({
-        success: false,
-        message: 'Incorrect current password'
-      });
+    if (user.password) {
+      if (!oldPassword) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please provide both current and new password'
+        });
+      }
+
+      const isMatch = await user.comparePassword(oldPassword);
+      if (!isMatch) {
+        return res.status(400).json({
+          success: false,
+          message: 'Incorrect current password'
+        });
+      }
     }
 
     user.password = newPassword;
@@ -349,23 +358,42 @@ exports.updateAccountSettings = async (req, res) => {
 // Delete Account (Permanent Account Removal)
 exports.deleteAccount = async (req, res) => {
   try {
-    const { password } = req.body;
-
-    if (!password) {
-      return res.status(400).json({
-        success: false,
-        message: 'Password is required to confirm account deletion'
-      });
-    }
+    const { password, idToken, confirmDelete } = req.body || {};
 
     const user = await User.findById(req.user.id).select('+password');
 
-    const isMatch = await user.comparePassword(password);
-    if (!isMatch) {
-      return res.status(400).json({
-        success: false,
-        message: 'Incorrect password. Account deletion failed.'
-      });
+    if (user.password) {
+      if (!password) {
+        return res.status(400).json({
+          success: false,
+          message: 'Password is required to confirm account deletion'
+        });
+      }
+
+      const isMatch = await user.comparePassword(password);
+      if (!isMatch) {
+        return res.status(400).json({
+          success: false,
+          message: 'Incorrect password. Account deletion failed.'
+        });
+      }
+    } else {
+      // Google OAuth account without a local password: verify Google re-auth or explicit confirmation
+      if (idToken) {
+        const { verifyGoogleToken } = require('../utils/googleAuth');
+        const googleUser = await verifyGoogleToken({ idToken });
+        if (googleUser.googleId !== user.googleId && googleUser.email !== user.email) {
+          return res.status(403).json({
+            success: false,
+            message: 'Google account does not match this user'
+          });
+        }
+      } else if (confirmDelete !== true) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please provide Google idToken or confirmDelete: true to delete this account'
+        });
+      }
     }
 
     const Post = require('../models/post.js');

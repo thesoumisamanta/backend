@@ -5,6 +5,7 @@ const {
   verifyEmailOTP,
   resendEmailOTP,
   login,
+  googleLogin,
   logout,
   getMe,
   updateFCMToken,
@@ -19,6 +20,7 @@ router.post('/register', register);
 router.post('/verify-email-otp', verifyEmailOTP);
 router.post('/resend-email-otp', resendEmailOTP);
 router.post('/login', login);
+router.post('/google', googleLogin);
 router.post('/refresh-token', refreshToken);
 router.post('/forgot-password', forgotPassword);
 router.post('/verify-otp', verifyOTP);

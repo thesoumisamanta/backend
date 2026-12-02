@@ -1,8 +1,9 @@
 const User = require('../models/user.js');
 const sendEmail = require('../utils/sendEmail.js');
+const { verifyGoogleToken } = require('../utils/googleAuth.js');
 
 // Send tokens in cookies & data object
-const sendTokens = async (user, statusCode, res, message = 'Login successful') => {
+const sendTokens = async (user, statusCode, res, message = 'Login successful', extraData = {}) => {
   const accessToken = user.getAccessToken();
   const refreshToken = user.getRefreshToken();
 
@@ -34,10 +35,51 @@ const sendTokens = async (user, statusCode, res, message = 'Login successful') =
       message,
       data: {
         accessToken,
-        refreshToken
+        refreshToken,
+        ...extraData
       }
     });
 };
+
+// Generate a unique username (3-30 chars) from email or display name for OAuth sign-ups
+const generateUniqueUsername = async (email, fullName) => {
+  const rawBase = (fullName || email.split('@')[0] || 'traveler')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+  let base = rawBase.slice(0, 22);
+  if (base.length < 3) {
+    base = `${base}user`.slice(0, 10);
+  }
+
+  let candidate = base;
+  let attempts = 0;
+  while (await User.exists({ username: candidate })) {
+    attempts += 1;
+    const suffix = Math.floor(1000 + Math.random() * 9000);
+    candidate = `${base.slice(0, 24)}_${suffix}`;
+    if (attempts > 10) {
+      candidate = `user_${Date.now().toString().slice(-8)}`;
+    }
+  }
+
+  return candidate;
+};
+
+// Strip sensitive fields before returning user object in auth responses
+const formatAuthUser = (user) => ({
+  _id: user._id,
+  username: user.username,
+  email: user.email,
+  fullName: user.fullName,
+  accountType: user.accountType,
+  authProvider: user.authProvider,
+  profilePicture: user.profilePicture,
+  isVerified: user.isVerified,
+  isEmailVerified: user.isEmailVerified
+});
 
 // Register user (Sends Verification OTP)
 exports.register = async (req, res, next) => {
@@ -249,6 +291,13 @@ exports.login = async (req, res, next) => {
       });
     }
 
+    if (!user.password) {
+      return res.status(401).json({
+        success: false,
+        message: 'This account uses Google Sign-In. Please continue with Google or reset your password to set one.'
+      });
+    }
+
     const isPasswordMatched = await user.comparePassword(password);
 
     if (!isPasswordMatched) {
@@ -290,6 +339,93 @@ exports.login = async (req, res, next) => {
   }
 };
 
+// Google OAuth Login / Auto-Register
+exports.googleLogin = async (req, res) => {
+  try {
+    const { idToken, accessToken, accountType, fcmToken } = req.body || {};
+
+    if (!idToken && !accessToken) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a Google idToken or accessToken'
+      });
+    }
+
+    const googleUser = await verifyGoogleToken({ idToken, accessToken });
+
+    // Look up by Google sub first, then fall back to verified email to seamlessly link accounts
+    let user = await User.findOne({
+      $or: [{ googleId: googleUser.googleId }, { email: googleUser.email }]
+    });
+
+    if (user) {
+      let needsSave = false;
+
+      if (!user.googleId) {
+        user.googleId = googleUser.googleId;
+        needsSave = true;
+      }
+
+      if (!user.isEmailVerified) {
+        user.isEmailVerified = true;
+        needsSave = true;
+      }
+
+      // Only populate avatar from Google if user doesn't already have a custom uploaded picture
+      const hasCustomAvatar =
+        user.profilePicture?.public_id ||
+        (user.profilePicture?.url && !user.profilePicture.url.includes('ui-avatars.com'));
+
+      if (!hasCustomAvatar && googleUser.picture) {
+        user.profilePicture = { url: googleUser.picture };
+        needsSave = true;
+      }
+
+      if (fcmToken && user.fcmToken !== fcmToken) {
+        user.fcmToken = fcmToken;
+        needsSave = true;
+      }
+
+      if (needsSave) {
+        await user.save();
+      }
+
+      return await sendTokens(user, 200, res, 'Google login successful', {
+        isNewUser: false,
+        user: formatAuthUser(user)
+      });
+    }
+
+    // First-time Google user: auto-create account without separate registration
+    const username = await generateUniqueUsername(googleUser.email, googleUser.name);
+    const fullName = googleUser.name?.trim() || username;
+    const validAccountType = accountType === 'business' ? 'business' : 'personal';
+
+    user = await User.create({
+      username,
+      email: googleUser.email,
+      fullName,
+      authProvider: 'google',
+      googleId: googleUser.googleId,
+      isEmailVerified: true,
+      accountType: validAccountType,
+      profilePicture: googleUser.picture ? { url: googleUser.picture } : { url: '' },
+      ...(fcmToken ? { fcmToken } : {})
+    });
+
+    return await sendTokens(user, 201, res, 'Account created and logged in with Google', {
+      isNewUser: true,
+      user: formatAuthUser(user)
+    });
+  } catch (error) {
+    const statusCode = error.statusCode || 500;
+    return res.status(statusCode).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
+
 // Refresh token
 exports.refreshToken = async (req, res, next) => {
   try {
@@ -303,7 +439,10 @@ exports.refreshToken = async (req, res, next) => {
     }
 
     const jwt = require('jsonwebtoken');
-    const decoded = jwt.verify(refreshToken, process.env.JWT_SECRET);
+    const decoded = jwt.verify(
+      refreshToken,
+      process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET
+    );
 
     const user = await User.findById(decoded.id);
 
