@@ -111,15 +111,7 @@ const userSchema = new mongoose.Schema({
   },
   isEmailVerified: {
     type: Boolean,
-    default: false
-  },
-  emailVerificationOTP: {
-    type: String,
-    default: null
-  },
-  emailVerificationOTPExpire: {
-    type: Date,
-    default: null
+    default: true
   },
   isPrivate: {
     type: Boolean,

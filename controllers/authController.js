@@ -87,7 +87,7 @@ const formatAuthUser = (user) => ({
   isEmailVerified: user.isEmailVerified
 });
 
-// Register user (Sends Verification OTP)
+// Register user
 exports.register = async (req, res, next) => {
   try {
     const { username, email, password, fullName, accountType } = req.body;
@@ -103,166 +103,30 @@ exports.register = async (req, res, next) => {
     const normalizedUsername = username.trim();
 
     // Check if user already exists
-    let user = await User.findOne({
+    const existingUser = await User.findOne({
       $or: [{ email: normalizedEmail }, { username: normalizedUsername }]
     });
 
-    if (user) {
-      // If user exists and is already email verified
-      if (user.isEmailVerified) {
-        return res.status(400).json({
-          success: false,
-          message: 'User already exists with this email or username'
-        });
-      }
-
-      // If user exists but email is NOT verified, update their info and re-send verification OTP
-      const otp = Math.floor(100000 + Math.random() * 900000).toString();
-      user.username = normalizedUsername;
-      user.email = normalizedEmail;
-      user.password = password;
-      user.fullName = fullName;
-      user.accountType = accountType || 'personal';
-      user.emailVerificationOTP = otp;
-      user.emailVerificationOTPExpire = new Date(Date.now() + 2 * 60 * 1000);
-      await user.save();
-
-      dispatchOtpEmail({
-        email: user.email,
-        subject: 'Vagabond - Verify Your Email Address',
-        otp,
-        type: 'VERIFICATION'
-      });
-
-      return res.status(200).json({
-        success: true,
-        message: 'Registration successful! OTP code sent to your email address.',
-        data: null
+    if (existingUser) {
+      return res.status(400).json({
+        success: false,
+        message: 'User already exists with this email or username'
       });
     }
 
-    // Generate 6-digit OTP code for new user
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-
-    user = await User.create({
+    await User.create({
       username: normalizedUsername,
       email: normalizedEmail,
       password,
       fullName,
       accountType: accountType || 'personal',
-      isEmailVerified: false,
-      emailVerificationOTP: otp,
-      emailVerificationOTPExpire: new Date(Date.now() + 2 * 60 * 1000)
-    });
-
-    dispatchOtpEmail({
-      email: user.email,
-      subject: 'Vagabond - Verify Your Email Address',
-      otp,
-      type: 'VERIFICATION'
+      isEmailVerified: true
     });
 
     res.status(201).json({
       success: true,
-      message: 'Registration successful! OTP code sent to your email address.',
+      message: 'Registration successful! Please log in.',
       data: null
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
-  }
-};
-
-// Verify Registration Email OTP
-exports.verifyEmailOTP = async (req, res) => {
-  try {
-    const { email, otp } = req.body;
-
-    if (!email || !otp) {
-      return res.status(400).json({
-        success: false,
-        message: 'Please provide email and verification OTP code'
-      });
-    }
-
-    const user = await User.findOne({
-      email: email.toLowerCase().trim(),
-      emailVerificationOTP: otp,
-      emailVerificationOTPExpire: { $gt: Date.now() }
-    });
-
-    if (!user) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid or expired verification OTP code'
-      });
-    }
-
-    user.isEmailVerified = true;
-    user.emailVerificationOTP = undefined;
-    user.emailVerificationOTPExpire = undefined;
-    await user.save();
-
-    res.status(200).json({
-      success: true,
-      message: 'OTP verified successfully',
-      data: null
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
-  }
-};
-
-// Resend Registration Email OTP
-exports.resendEmailOTP = async (req, res) => {
-  try {
-    const { email } = req.body;
-
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        message: 'Please provide your email address'
-      });
-    }
-
-    const user = await User.findOne({ email: email.toLowerCase().trim() });
-
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: 'User account not found'
-      });
-    }
-
-    if (user.isEmailVerified) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email address is already verified. Please log in.'
-      });
-    }
-
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-
-    user.emailVerificationOTP = otp;
-    user.emailVerificationOTPExpire = new Date(Date.now() + 2 * 60 * 1000);
-    await user.save({ validateBeforeSave: false });
-
-    dispatchOtpEmail({
-      email: user.email,
-      subject: 'Vagabond - Verify Your Email Address',
-      otp,
-      type: 'VERIFICATION'
-    });
-
-    res.status(200).json({
-      success: true,
-      message: 'Verification OTP resent to your email address',
-      data: process.env.NODE_ENV !== 'production' ? { otp } : null
     });
   } catch (error) {
     res.status(500).json({
@@ -310,29 +174,6 @@ exports.login = async (req, res, next) => {
       return res.status(401).json({
         success: false,
         message: 'Invalid email/username or password'
-      });
-    }
-
-    // Check if email is verified
-    if (!user.isEmailVerified) {
-      // Auto-generate fresh 6-digit verification OTP
-      const otp = Math.floor(100000 + Math.random() * 900000).toString();
-      user.emailVerificationOTP = otp;
-      user.emailVerificationOTPExpire = new Date(Date.now() + 2 * 60 * 1000);
-      await user.save({ validateBeforeSave: false });
-
-      dispatchOtpEmail({
-        email: user.email,
-        subject: 'Vagabond - Verify Your Email Address',
-        otp,
-        type: 'VERIFICATION'
-      });
-
-      return res.status(403).json({
-        success: false,
-        message: 'Your email address is not verified. A fresh OTP code has been sent to your email.',
-        requiresVerification: true,
-        email: user.email
       });
     }
 

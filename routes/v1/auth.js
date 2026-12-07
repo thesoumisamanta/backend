@@ -2,8 +2,6 @@ const express = require('express');
 const router = express.Router();
 const {
   register,
-  verifyEmailOTP,
-  resendEmailOTP,
   login,
   googleLogin,
   logout,
@@ -17,8 +15,6 @@ const {
 const { isAuthenticated } = require('../../middleware/auth');
 
 router.post('/register', register);
-router.post('/verify-email-otp', verifyEmailOTP);
-router.post('/resend-email-otp', resendEmailOTP);
 router.post('/login', login);
 router.post('/google', googleLogin);
 router.post('/refresh-token', refreshToken);
