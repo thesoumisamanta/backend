@@ -2,6 +2,12 @@ const User = require('../models/user.js');
 const sendEmail = require('../utils/sendEmail.js');
 const { verifyGoogleToken } = require('../utils/googleAuth.js');
 
+const dispatchOtpEmail = ({ email, subject, otp, type }) => {
+  sendEmail({ email, subject, otp, type }).catch((err) => {
+    console.error('❌ Failed to dispatch OTP email:', err.message);
+  });
+};
+
 // Send tokens in cookies & data object
 const sendTokens = async (user, statusCode, res, message = 'Login successful', extraData = {}) => {
   const accessToken = user.getAccessToken();
@@ -121,7 +127,7 @@ exports.register = async (req, res, next) => {
       user.emailVerificationOTPExpire = new Date(Date.now() + 2 * 60 * 1000);
       await user.save();
 
-      await sendEmail({
+      dispatchOtpEmail({
         email: user.email,
         subject: 'Vagabond - Verify Your Email Address',
         otp,
@@ -149,7 +155,7 @@ exports.register = async (req, res, next) => {
       emailVerificationOTPExpire: new Date(Date.now() + 2 * 60 * 1000)
     });
 
-    await sendEmail({
+    dispatchOtpEmail({
       email: user.email,
       subject: 'Vagabond - Verify Your Email Address',
       otp,
@@ -246,7 +252,7 @@ exports.resendEmailOTP = async (req, res) => {
     user.emailVerificationOTPExpire = new Date(Date.now() + 2 * 60 * 1000);
     await user.save({ validateBeforeSave: false });
 
-    await sendEmail({
+    dispatchOtpEmail({
       email: user.email,
       subject: 'Vagabond - Verify Your Email Address',
       otp,
@@ -315,7 +321,7 @@ exports.login = async (req, res, next) => {
       user.emailVerificationOTPExpire = new Date(Date.now() + 2 * 60 * 1000);
       await user.save({ validateBeforeSave: false });
 
-      await sendEmail({
+      dispatchOtpEmail({
         email: user.email,
         subject: 'Vagabond - Verify Your Email Address',
         otp,
@@ -567,7 +573,7 @@ exports.forgotPassword = async (req, res) => {
     user.resetPasswordOTPExpire = new Date(Date.now() + 2 * 60 * 1000); // 10 minutes expiry
     await user.save({ validateBeforeSave: false });
 
-    await sendEmail({
+    dispatchOtpEmail({
       email: user.email,
       subject: 'Vagabond - Password Reset OTP',
       otp,
