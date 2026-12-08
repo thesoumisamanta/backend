@@ -1,4 +1,5 @@
 const User = require('../models/user.js');
+const Post = require('../models/post.js');
 const Notification = require('../models/notification.js');
 const { uploadImage, deleteFile } = require('../utils/cloudinary');
 const { createNotification } = require('../utils/notificationHelper');
@@ -8,8 +9,8 @@ exports.getUserProfile = async (req, res) => {
   try {
     const user = await User.findById(req.params.id)
       .select('-password')
-      .populate('followers', 'username fullName profilePicture')
-      .populate('following', 'username fullName profilePicture');
+      .populate('followers', 'username fullName profilePicture accountType isVerified')
+      .populate('following', 'username fullName profilePicture accountType isVerified');
 
     if (!user) {
       return res.status(404).json({
@@ -23,12 +24,56 @@ exports.getUserProfile = async (req, res) => {
       follower => follower._id.toString() === req.user.id
     );
 
+    // Compute distinct areas visited from this user's posts
+    const rawLocations = await Post.distinct('location', {
+      user: user._id,
+      location: { $exists: true, $ne: '' }
+    });
+    const uniqueAreas = new Set(
+      rawLocations
+        .map(loc => String(loc).trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const areasVisitedCount = uniqueAreas.size;
+
+    // Compute mutual followers between logged-in user's following list and target user's followers
+    let mutualFollowers = [];
+    let mutualFollowersCount = 0;
+
+    if (user._id.toString() !== req.user.id) {
+      const currentUser = await User.findById(req.user.id).select('following');
+      const followingSet = new Set(
+        (currentUser?.following || []).map(id => id.toString())
+      );
+
+      const allMutuals = user.followers.filter(
+        follower =>
+          follower &&
+          follower._id &&
+          follower._id.toString() !== req.user.id &&
+          followingSet.has(follower._id.toString())
+      );
+
+      mutualFollowersCount = allMutuals.length;
+      mutualFollowers = allMutuals.slice(0, 2).map(follower => ({
+        _id: follower._id,
+        username: follower.username,
+        fullName: follower.fullName,
+        profilePicture: follower.profilePicture,
+        accountType: follower.accountType || 'personal',
+        isVerified: Boolean(follower.isVerified)
+      }));
+    }
+
     res.status(200).json({
       success: true,
       message: 'User profile retrieved successfully',
       data: {
         user,
-        isFollowing
+        isFollowing,
+        areasVisitedCount,
+        mutualFollowersCount,
+        mutualFollowers
       }
     });
   } catch (error) {
@@ -42,54 +87,92 @@ exports.getUserProfile = async (req, res) => {
 // Update user profile
 exports.updateProfile = async (req, res) => {
   try {
-    const updateData = {
-      fullName: req.body.fullName,
-      bio: req.body.bio,
-      location: req.body.location,
-      website: req.body.website,
-      businessEmail: req.body.businessEmail,
-      isPrivate: req.body.isPrivate
-    };
+    const updateData = {};
 
-    // Handle profile picture upload
-    if (req.files && req.files.profilePicture) {
-      const user = await User.findById(req.user.id);
-
-      // Delete old profile picture
-      if (user.profilePicture && user.profilePicture.public_id) {
-        await deleteFile(user.profilePicture.public_id);
+    if (req.body.fullName !== undefined) {
+      const trimmedFullName = String(req.body.fullName).trim();
+      if (!trimmedFullName) {
+        return res.status(400).json({
+          success: false,
+          message: 'Full name cannot be empty'
+        });
       }
-
-      const result = await uploadImage(
-        req.files.profilePicture[0].buffer,
-        'travel-diary/profiles'
-      );
-
-      updateData.profilePicture = result;
+      updateData.fullName = trimmedFullName;
     }
 
-    // Handle cover photo upload
-    if (req.files && req.files.coverPhoto) {
-      const user = await User.findById(req.user.id);
+    if (req.body.bio !== undefined) {
+      updateData.bio = String(req.body.bio).trim();
+    }
 
-      // Delete old cover photo
-      if (user.coverPhoto && user.coverPhoto.public_id) {
-        await deleteFile(user.coverPhoto.public_id);
+    if (req.body.location !== undefined) {
+      updateData.location = String(req.body.location).trim();
+    }
+
+    if (req.body.website !== undefined) {
+      updateData.website = String(req.body.website).trim();
+    }
+
+    if (req.body.businessEmail !== undefined) {
+      updateData.businessEmail = String(req.body.businessEmail).trim();
+    }
+
+    if (req.body.isPrivate !== undefined) {
+      if (typeof req.body.isPrivate === 'boolean') {
+        updateData.isPrivate = req.body.isPrivate;
+      } else {
+        updateData.isPrivate = String(req.body.isPrivate).toLowerCase() === 'true';
+      }
+    }
+
+    const hasProfilePicture = Boolean(req.files && req.files.profilePicture && req.files.profilePicture[0]);
+    const hasCoverPhoto = Boolean(req.files && req.files.coverPhoto && req.files.coverPhoto[0]);
+
+    if (hasProfilePicture || hasCoverPhoto) {
+      const existingUser = await User.findById(req.user.id);
+      if (!existingUser) {
+        return res.status(404).json({
+          success: false,
+          message: 'User not found'
+        });
       }
 
-      const result = await uploadImage(
-        req.files.coverPhoto[0].buffer,
-        'travel-diary/covers'
-      );
+      if (hasProfilePicture) {
+        if (existingUser.profilePicture && existingUser.profilePicture.public_id) {
+          await deleteFile(existingUser.profilePicture.public_id);
+        }
 
-      updateData.coverPhoto = result;
+        const result = await uploadImage(
+          req.files.profilePicture[0].buffer,
+          'travel-diary/profiles'
+        );
+        updateData.profilePicture = result;
+      }
+
+      if (hasCoverPhoto) {
+        if (existingUser.coverPhoto && existingUser.coverPhoto.public_id) {
+          await deleteFile(existingUser.coverPhoto.public_id);
+        }
+
+        const result = await uploadImage(
+          req.files.coverPhoto[0].buffer,
+          'travel-diary/covers'
+        );
+        updateData.coverPhoto = result;
+      }
     }
 
     const user = await User.findByIdAndUpdate(
       req.user.id,
       updateData,
       { new: true, runValidators: true }
-    );
+    ).select('-password -refreshToken');
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found'
+      });
+    }
 
     res.status(200).json({
       success: true,
