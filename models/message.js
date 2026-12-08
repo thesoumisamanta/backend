@@ -28,7 +28,9 @@ const messageSchema = new mongoose.Schema({
   media: {
     public_id: { type: String, default: null },
     url:       { type: String, default: null },
-    type:      { type: String, default: null }   // 'image' | 'video' | 'audio'
+    type:      { type: String, default: null },  // 'image' | 'video' | 'audio'
+    duration:  { type: Number, default: null },  // seconds (for audio/video)
+    waveform:  { type: [Number], default: [] }   // normalized 0..1 bars for audio
   },
   // FIX 6: Reply-to-message (WhatsApp-style message quoting)
   replyTo: {
@@ -68,6 +70,19 @@ const messageSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  isPinned: {
+    type: Boolean,
+    default: false
+  },
+  pinnedAt: {
+    type: Date,
+    default: null
+  },
+  pinnedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
   reactions: [{
     user: {
       type: mongoose.Schema.Types.ObjectId,
@@ -89,5 +104,6 @@ const messageSchema = new mongoose.Schema({
 messageSchema.index({ chat: 1, createdAt: -1 });
 messageSchema.index({ chat: 1, sender: 1, status: 1 }); // For delivered-on-reconnect query
 messageSchema.index({ chat: 1, text: 'text' }); // For message search (FIX 12)
+messageSchema.index({ chat: 1, isPinned: 1, pinnedAt: -1 });
 
 module.exports = mongoose.model('Message', messageSchema);

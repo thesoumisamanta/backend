@@ -302,7 +302,7 @@ const initSocket = (server) => {
         if (message.replyTo) {
           await message.populate({
             path: 'replyTo',
-            select: 'text messageType sender',
+            select: 'text messageType media isDeleted sender',
             populate: { path: 'sender', select: 'username fullName profilePicture' }
           });
         }
@@ -348,8 +348,9 @@ const initSocket = (server) => {
           });
         }
 
-        // ── FIX 9: Only push notify if recipient is actually offline ──
-        if (!isRecipientOnline) {
+        // ── FIX 9: Only push notify if recipient is offline and has not muted this chat
+        const isRecipientMuted = (chat.mutedBy || []).some(id => id.toString() === otherUserId);
+        if (!isRecipientOnline && !isRecipientMuted) {
           try {
             const otherUser = await User.findById(otherUserId).select('fcmToken');
             if (otherUser && otherUser.fcmToken) {
@@ -466,6 +467,9 @@ const initSocket = (server) => {
 
         message.isDeleted = true;
         message.text = 'This message was unsent';
+        message.isPinned = false;
+        message.pinnedAt = null;
+        message.pinnedBy = null;
         await message.save();
 
         const payload = { messageId: message._id, chatId: message.chat };

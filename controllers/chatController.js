@@ -5,6 +5,48 @@ const { uploadImage, uploadVideo, deleteFile } = require('../utils/cloudinary');
 const { sendNotification } = require('../config/firebase');
 const { emitToUser, emitToRoom } = require('../config/socket');
 
+const getNotificationModeForUser = (chat, userId) => {
+  const mutedList = chat?.mutedBy || [];
+  const isMuted = mutedList.some(id => id.toString() === userId.toString());
+  return isMuted ? 'muted' : 'normal';
+};
+
+const formatChatForUser = (chatDoc, userId, extra = {}) => {
+  const obj = typeof chatDoc.toObject === 'function' ? chatDoc.toObject() : { ...chatDoc };
+  const notificationMode = getNotificationModeForUser(obj, userId);
+  return {
+    ...obj,
+    notificationMode,
+    isMuted: notificationMode === 'muted',
+    ...extra
+  };
+};
+
+const parseWaveform = (raw) => {
+  if (!raw) return [];
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .slice(0, 64)
+      .map(n => Number(n))
+      .filter(n => Number.isFinite(n))
+      .map(n => Math.max(0.05, Math.min(1, Number(n.toFixed(3)))));
+  } catch (_) {
+    return [];
+  }
+};
+
+const getPinnedMessagesForChat = async (chatId) => {
+  return Message.find({
+    chat: chatId,
+    isDeleted: false,
+    isPinned: true
+  })
+    .populate('sender', 'username fullName profilePicture')
+    .sort({ pinnedAt: -1 });
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Get or create a 1:1 chat session between current user and another user
 // ─────────────────────────────────────────────────────────────────────────────
@@ -58,10 +100,17 @@ exports.getOrCreateChat = async (req, res) => {
       );
     }
 
+    const pinnedMessages = await getPinnedMessagesForChat(chat._id);
+
     res.status(200).json({
       success: true,
       message: 'Chat session retrieved successfully',
-      data: { chat }
+      data: {
+        chat: formatChatForUser(chat, req.user.id, {
+          pinnedMessages,
+          pinnedCount: pinnedMessages.length
+        })
+      }
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -84,10 +133,12 @@ exports.getChats = async (req, res) => {
       })
       .sort({ lastMessageTime: -1 });
 
+    const formattedChats = chats.map(c => formatChatForUser(c, req.user.id));
+
     res.status(200).json({
       success: true,
       message: 'Chats list retrieved successfully',
-      data: { chats }
+      data: { chats: formattedChats }
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -168,12 +219,26 @@ exports.sendMessage = async (req, res) => {
 
         if (isVideo) {
           const result = await uploadVideo(req.file.buffer, 'travel-diary/chats');
-          messageData.media = { public_id: result.public_id, url: result.url, type: 'video' };
+          const parsedDuration = Number(req.body.duration);
+          messageData.media = {
+            public_id: result.public_id,
+            url: result.url,
+            type: 'video',
+            ...(Number.isFinite(parsedDuration) && parsedDuration > 0 ? { duration: Math.round(parsedDuration) } : {})
+          };
           messageData.messageType = 'video';
         } else if (isAudio) {
-          // For audio, use uploadVideo util (Cloudinary handles audio too) or uploadImage
+          // For audio, use uploadVideo util (Cloudinary handles audio too)
           const result = await uploadVideo(req.file.buffer, 'travel-diary/chats/audio');
-          messageData.media = { public_id: result.public_id, url: result.url, type: 'audio' };
+          const parsedDuration = Number(req.body.duration);
+          const waveform = parseWaveform(req.body.waveform);
+          messageData.media = {
+            public_id: result.public_id,
+            url: result.url,
+            type: 'audio',
+            duration: Number.isFinite(parsedDuration) && parsedDuration >= 0 ? Math.round(parsedDuration) : 0,
+            waveform
+          };
           messageData.messageType = 'audio';
         } else {
           const result = await uploadImage(req.file.buffer, 'travel-diary/chats');
@@ -199,7 +264,7 @@ exports.sendMessage = async (req, res) => {
       if (message.replyTo) {
         await message.populate({
           path: 'replyTo',
-          select: 'text messageType sender',
+          select: 'text messageType media isDeleted sender',
           populate: { path: 'sender', select: 'username fullName profilePicture' }
         });
       }
@@ -225,8 +290,9 @@ exports.sendMessage = async (req, res) => {
         });
       }
 
-      // FIX 9: Only push-notify if recipient is truly offline
-      if (!isRecipientOnline && otherUser?.fcmToken) {
+      // FIX 9: Only push-notify if recipient is offline and has not muted this chat
+      const isRecipientMuted = getNotificationModeForUser(chat, otherUserId) === 'muted';
+      if (!isRecipientOnline && !isRecipientMuted && otherUser?.fcmToken) {
         try {
           await sendNotification(
             otherUser.fcmToken,
@@ -285,7 +351,7 @@ exports.getMessages = async (req, res) => {
       .populate('sender', 'username fullName profilePicture')
       .populate({
         path: 'replyTo',
-        select: 'text messageType sender isDeleted',
+        select: 'text messageType media sender isDeleted',
         populate: { path: 'sender', select: 'username fullName profilePicture' }
       })
       .populate('sharedPost')
@@ -297,6 +363,8 @@ exports.getMessages = async (req, res) => {
     const reversed = messages.reverse();
     const hasMore = messages.length === limit;
     const nextCursor = reversed.length > 0 ? reversed[0].createdAt.toISOString() : null;
+    const pinnedMessages = await getPinnedMessagesForChat(chatId);
+    const notificationMode = getNotificationModeForUser(chat, req.user.id);
 
     res.status(200).json({
       success: true,
@@ -304,7 +372,10 @@ exports.getMessages = async (req, res) => {
       data: {
         messages: reversed,
         hasMore,
-        nextCursor // pass this as `before` in next request to load older messages
+        nextCursor, // pass this as `before` in next request to load older messages
+        pinnedMessages,
+        pinnedCount: pinnedMessages.length,
+        notificationMode
       }
     });
   } catch (error) {
@@ -489,6 +560,9 @@ exports.deleteMessage = async (req, res) => {
 
     message.isDeleted = true;
     message.text = 'This message was unsent';
+    message.isPinned = false;
+    message.pinnedAt = null;
+    message.pinnedBy = null;
 
     // Remove media from Cloudinary
     if (message.media && message.media.public_id) {
@@ -634,6 +708,130 @@ exports.declineChatRequest = async (req, res) => {
       success: true,
       message: 'Message request declined',
       data: null
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pin or unpin a message in a chat
+// POST /api/v1/chats/:chatId/messages/:messageId/pin
+// ─────────────────────────────────────────────────────────────────────────────
+exports.togglePinMessage = async (req, res) => {
+  try {
+    const { chatId, messageId } = req.params;
+
+    const chat = await Chat.findById(chatId);
+    if (!chat) {
+      return res.status(404).json({ success: false, message: 'Chat not found' });
+    }
+
+    if (!chat.participants.map(p => p.toString()).includes(req.user.id)) {
+      return res.status(403).json({
+        success: false,
+        message: 'You are not a participant in this chat'
+      });
+    }
+
+    const message = await Message.findOne({ _id: messageId, chat: chatId });
+    if (!message || message.isDeleted) {
+      return res.status(404).json({ success: false, message: 'Message not found' });
+    }
+
+    const nextPinned =
+      typeof req.body?.isPinned === 'boolean' ? req.body.isPinned : !message.isPinned;
+
+    message.isPinned = nextPinned;
+    message.pinnedAt = nextPinned ? new Date() : null;
+    message.pinnedBy = nextPinned ? req.user.id : null;
+    await message.save();
+
+    await message.populate('sender', 'username fullName profilePicture');
+    if (message.replyTo) {
+      await message.populate({
+        path: 'replyTo',
+        select: 'text messageType media isDeleted sender',
+        populate: { path: 'sender', select: 'username fullName profilePicture' }
+      });
+    }
+
+    const pinnedMessages = await getPinnedMessagesForChat(chatId);
+    const payload = {
+      chatId,
+      messageId: message._id,
+      isPinned: nextPinned,
+      pinnedMessages,
+      pinnedCount: pinnedMessages.length
+    };
+
+    emitToRoom(chatId, 'message_pinned', payload);
+    const otherUserId = chat.participants.find(id => id.toString() !== req.user.id)?.toString();
+    if (otherUserId) {
+      emitToUser(otherUserId, 'message_pinned', payload);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: nextPinned ? 'Message pinned' : 'Message unpinned',
+      data: {
+        message,
+        pinnedMessages,
+        pinnedCount: pinnedMessages.length
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Update notification mode ('normal' | 'muted') for the current user in a chat
+// PUT /api/v1/chats/:chatId/notification
+// ─────────────────────────────────────────────────────────────────────────────
+exports.updateChatNotificationMode = async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const requestedMode = req.body?.mode;
+
+    const chat = await Chat.findById(chatId);
+    if (!chat) {
+      return res.status(404).json({ success: false, message: 'Chat not found' });
+    }
+
+    if (!chat.participants.map(p => p.toString()).includes(req.user.id)) {
+      return res.status(403).json({
+        success: false,
+        message: 'You are not a participant in this chat'
+      });
+    }
+
+    const currentlyMuted = (chat.mutedBy || []).some(id => id.toString() === req.user.id);
+    const nextMode =
+      requestedMode === 'muted' || requestedMode === 'normal'
+        ? requestedMode
+        : currentlyMuted
+          ? 'normal'
+          : 'muted';
+
+    if (nextMode === 'muted') {
+      if (!currentlyMuted) {
+        chat.mutedBy = [...(chat.mutedBy || []), req.user.id];
+      }
+    } else {
+      chat.mutedBy = (chat.mutedBy || []).filter(id => id.toString() !== req.user.id);
+    }
+
+    await chat.save();
+
+    res.status(200).json({
+      success: true,
+      message: nextMode === 'muted' ? 'Chat notifications muted' : 'Chat notifications set to normal',
+      data: {
+        chatId,
+        notificationMode: nextMode,
+        isMuted: nextMode === 'muted'
+      }
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
