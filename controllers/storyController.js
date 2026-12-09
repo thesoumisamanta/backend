@@ -97,8 +97,14 @@ exports.getFollowingStories = async (req, res) => {
         v => v.user.toString() === req.user.id
       );
 
+      const nonOwnerViewers = story.viewers.filter(
+        v => v.user && v.user.toString() !== userId
+      );
+
       groupedStories[userId].stories.push({
         ...story.toObject(),
+        viewers: nonOwnerViewers,
+        viewsCount: nonOwnerViewers.length,
         hasViewed
       });
     });
@@ -130,11 +136,23 @@ exports.getUserStories = async (req, res) => {
       .populate('user', 'username fullName profilePicture accountType isVerified')
       .sort({ createdAt: -1 });
 
+    const storiesWithFilteredViewers = stories.map(story => {
+      const ownerId = story.user._id.toString();
+      const nonOwnerViewers = story.viewers.filter(
+        v => v.user && v.user.toString() !== ownerId
+      );
+      return {
+        ...story.toObject(),
+        viewers: nonOwnerViewers,
+        viewsCount: nonOwnerViewers.length
+      };
+    });
+
     res.status(200).json({
       success: true,
       message: 'User stories retrieved successfully',
       data: {
-        stories
+        stories: storiesWithFilteredViewers
       }
     });
   } catch (error) {
@@ -164,7 +182,10 @@ exports.viewStory = async (req, res) => {
 
     if (!hasViewed) {
       story.viewers.push({ user: req.user.id });
-      story.viewsCount += 1;
+      // Do not count the story owner's own view in viewsCount
+      if (story.user.toString() !== req.user.id) {
+        story.viewsCount += 1;
+      }
       await story.save();
     }
 
@@ -237,11 +258,15 @@ exports.getStoryViewers = async (req, res) => {
       });
     }
 
+    const otherViewers = story.viewers.filter(
+      v => v.user && v.user._id && v.user._id.toString() !== story.user.toString()
+    );
+
     res.status(200).json({
       success: true,
       message: 'Story viewers retrieved successfully',
       data: {
-        viewers: story.viewers
+        viewers: otherViewers
       }
     });
   } catch (error) {

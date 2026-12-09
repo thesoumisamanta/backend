@@ -24,6 +24,11 @@ exports.getUserProfile = async (req, res) => {
       follower => follower._id.toString() === req.user.id
     );
 
+    // Check if this user is already following the current user
+    const isFollowedBy = user.following.some(
+      followedUser => followedUser && followedUser._id && followedUser._id.toString() === req.user.id
+    );
+
     // Compute distinct areas visited from this user's posts
     const rawLocations = await Post.distinct('location', {
       user: user._id,
@@ -71,6 +76,7 @@ exports.getUserProfile = async (req, res) => {
       data: {
         user,
         isFollowing,
+        isFollowedBy,
         areasVisitedCount,
         mutualFollowersCount,
         mutualFollowers
