@@ -59,10 +59,10 @@ const createNotification = async ({
       notification
     });
 
-    // ── FCM push (only if recipient has a token and we don't skip) ────────
+    // ── FCM push (always deliver when recipient has a token unless skipped) ─
     if (!skipPush) {
-      const recipient = await User.findById(recipientId).select('fcmToken isOnline');
-      if (recipient && recipient.fcmToken && !recipient.isOnline) {
+      const recipient = await User.findById(recipientId).select('fcmToken');
+      if (recipient && recipient.fcmToken) {
         await sendNotification(
           recipient.fcmToken,
           fcmTitle || typeToTitle(type),

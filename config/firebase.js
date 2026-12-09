@@ -33,20 +33,55 @@ if (!admin.apps.length) {
   }
 }
 
+const ANDROID_NOTIFICATION_CHANNEL_ID = 'vagabond_notifications';
+
+/**
+ * FCM requires all data payload values to be strings.
+ */
+const stringifyDataPayload = (data = {}) => {
+  const result = {};
+  if (!data || typeof data !== 'object') return result;
+  for (const [key, value] of Object.entries(data)) {
+    if (value !== undefined && value !== null) {
+      result[key] = typeof value === 'string' ? value : String(value);
+    }
+  }
+  return result;
+};
+
+const buildCommonPayload = (title, body, data) => ({
+  notification: {
+    title: title || 'Vagabond',
+    body: body || '',
+  },
+  data: stringifyDataPayload(data),
+  android: {
+    priority: 'high',
+    notification: {
+      channelId: ANDROID_NOTIFICATION_CHANNEL_ID,
+      icon: 'ic_notification',
+      sound: 'default',
+    },
+  },
+  apns: {
+    payload: {
+      aps: {
+        sound: 'default',
+      },
+    },
+  },
+});
+
 const sendNotification = async (token, title, body, data = {}) => {
-  // Check if Firebase is initialized
   if (!firebaseInitialized) {
     console.warn('Firebase not initialized, skipping notification');
     return null;
   }
+  if (!token) return null;
 
   try {
     const message = {
-      notification: {
-        title,
-        body,
-      },
-      data,
+      ...buildCommonPayload(title, body, data),
       token,
     };
 
@@ -55,41 +90,40 @@ const sendNotification = async (token, title, body, data = {}) => {
     return response;
   } catch (error) {
     console.error('Error sending notification:', error.message);
-    // Don't throw error - just log it
     return null;
   }
 };
 
 const sendMulticastNotification = async (tokens, title, body, data = {}) => {
-  // Check if Firebase is initialized
   if (!firebaseInitialized) {
     console.warn('Firebase not initialized, skipping multicast notification');
     return null;
   }
 
+  const validTokens = [...new Set((tokens || []).filter(t => typeof t === 'string' && t.trim().length > 0))];
+  if (validTokens.length === 0) return null;
+
   try {
     const message = {
-      notification: {
-        title,
-        body,
-      },
-      data,
-      tokens,
+      ...buildCommonPayload(title, body, data),
+      tokens: validTokens,
     };
 
-    const response = await admin.messaging().sendMulticast(message);
+    const messaging = admin.messaging();
+    const response = typeof messaging.sendEachForMulticast === 'function'
+      ? await messaging.sendEachForMulticast(message)
+      : await messaging.sendMulticast(message);
     console.log(`Successfully sent ${response.successCount} notifications`);
     return response;
   } catch (error) {
     console.error('Error sending multicast notification:', error.message);
-    // Don't throw error - just log it
     return null;
   }
 };
 
-module.exports = { 
-  admin, 
-  sendNotification, 
+module.exports = {
+  admin,
+  sendNotification,
   sendMulticastNotification,
-  firebaseInitialized // Export this so controllers can check if Firebase is available
+  firebaseInitialized
 };

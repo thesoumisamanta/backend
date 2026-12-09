@@ -139,7 +139,7 @@ exports.register = async (req, res, next) => {
 // Login user
 exports.login = async (req, res, next) => {
   try {
-    const { emailOrUsername, password } = req.body;
+    const { emailOrUsername, password, fcmToken } = req.body;
 
     if (!emailOrUsername || !password) {
       return res.status(400).json({
@@ -175,6 +175,11 @@ exports.login = async (req, res, next) => {
         success: false,
         message: 'Invalid email/username or password'
       });
+    }
+
+    if (fcmToken && user.fcmToken !== fcmToken) {
+      user.fcmToken = fcmToken;
+      await User.findByIdAndUpdate(user._id, { fcmToken });
     }
 
     await sendTokens(user, 200, res);
@@ -320,8 +325,8 @@ exports.refreshToken = async (req, res, next) => {
 // Logout user
 exports.logout = async (req, res, next) => {
   try {
-    // Clear refresh token from database
-    await User.findByIdAndUpdate(req.user.id, { refreshToken: null });
+    // Clear refresh token and FCM token from database
+    await User.findByIdAndUpdate(req.user.id, { refreshToken: null, fcmToken: null });
 
     res
       .cookie('accessToken', null, {

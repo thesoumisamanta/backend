@@ -348,9 +348,9 @@ const initSocket = (server) => {
           });
         }
 
-        // ── FIX 9: Only push notify if recipient is offline and has not muted this chat
+        // Send FCM push if recipient has not muted this chat (also covers background/killed sockets before disconnect fires)
         const isRecipientMuted = (chat.mutedBy || []).some(id => id.toString() === otherUserId);
-        if (!isRecipientOnline && !isRecipientMuted) {
+        if (!isRecipientMuted) {
           try {
             const otherUser = await User.findById(otherUserId).select('fcmToken');
             if (otherUser && otherUser.fcmToken) {
@@ -358,7 +358,11 @@ const initSocket = (server) => {
                 otherUser.fcmToken,
                 `${socket.user.username}`,
                 text || 'Sent a message',
-                { type: 'message', chatId: chat._id.toString() }
+                {
+                  type: 'message',
+                  chatId: chat._id.toString(),
+                  messageId: message._id.toString()
+                }
               );
             }
           } catch (notifErr) {
