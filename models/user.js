@@ -137,6 +137,39 @@ const userSchema = new mongoose.Schema({
     type: Date,
     default: Date.now
   },
+  visitedPlaces: [{
+    name: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 150
+    },
+    latitude: {
+      type: Number,
+      required: true,
+      min: -90,
+      max: 90
+    },
+    longitude: {
+      type: Number,
+      required: true,
+      min: -180,
+      max: 180
+    },
+    visitedAt: {
+      type: Date,
+      required: true
+    },
+    notes: {
+      type: String,
+      maxlength: 300,
+      default: ''
+    },
+    createdAt: {
+      type: Date,
+      default: Date.now
+    }
+  }],
   createdAt: {
     type: Date,
     default: Date.now

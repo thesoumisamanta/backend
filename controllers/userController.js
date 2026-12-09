@@ -5,6 +5,47 @@ const { uploadImage, deleteFile } = require('../utils/cloudinary');
 const { createNotification } = require('../utils/notificationHelper');
 const { getStoryStatusMap, attachStoryStatusToUsers } = require('../utils/storyStatusHelper');
 
+const sortVisitedPlaces = (places = []) => {
+  return [...places].sort((a, b) => {
+    const timeA = new Date(a.visitedAt || 0).getTime();
+    const timeB = new Date(b.visitedAt || 0).getTime();
+    if (timeA !== timeB) return timeA - timeB;
+    return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+  });
+};
+
+const parseVisitedPlaceInput = (body = {}) => {
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name) {
+    return { error: 'Place name is required' };
+  }
+
+  const latitude = Number(body.latitude);
+  const longitude = Number(body.longitude);
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    return { error: 'Latitude must be a valid number between -90 and 90' };
+  }
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    return { error: 'Longitude must be a valid number between -180 and 180' };
+  }
+
+  const visitedDate = body.visitedAt ? new Date(body.visitedAt) : null;
+  if (!visitedDate || Number.isNaN(visitedDate.getTime())) {
+    return { error: 'A valid visit date (visitedAt) is required' };
+  }
+
+  const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : '';
+  return {
+    value: {
+      name: name.slice(0, 150),
+      latitude,
+      longitude,
+      visitedAt: visitedDate,
+      notes
+    }
+  };
+};
+
 // Get user profile
 exports.getUserProfile = async (req, res) => {
   try {
@@ -30,16 +71,21 @@ exports.getUserProfile = async (req, res) => {
       followedUser => followedUser && followedUser._id && followedUser._id.toString() === req.user.id
     );
 
-    // Compute distinct areas visited from this user's posts
+    // Compute distinct areas visited from posts + explicit visitedPlaces
     const rawLocations = await Post.distinct('location', {
       user: user._id,
       location: { $exists: true, $ne: '' }
     });
-    const uniqueAreas = new Set(
-      rawLocations
-        .map(loc => String(loc).trim().toLowerCase())
-        .filter(Boolean)
-    );
+    const isOwner = user._id.toString() === req.user.id;
+    const canViewVisitedPlaces = !user.isPrivate || isOwner || isFollowing;
+    const visitedPlaces = canViewVisitedPlaces
+      ? sortVisitedPlaces(user.visitedPlaces || [])
+      : [];
+
+    const uniqueAreas = new Set([
+      ...rawLocations.map(loc => String(loc).trim().toLowerCase()).filter(Boolean),
+      ...visitedPlaces.map(p => String(p.name || '').trim().toLowerCase()).filter(Boolean)
+    ]);
     const areasVisitedCount = uniqueAreas.size;
 
     // Compute mutual followers between logged-in user's following list and target user's followers
@@ -87,6 +133,7 @@ exports.getUserProfile = async (req, res) => {
         hasActiveStory: storyStatus.hasActiveStory,
         hasUnviewedStory: storyStatus.hasUnviewedStory,
         areasVisitedCount,
+        visitedPlaces,
         mutualFollowersCount,
         mutualFollowers
       }
@@ -96,6 +143,124 @@ exports.getUserProfile = async (req, res) => {
       success: false,
       message: error.message
     });
+  }
+};
+
+
+// Get logged-in user's visited places (sorted chronologically)
+exports.getMyVisitedPlaces = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('visitedPlaces');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited places retrieved successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces || [])
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Add a visited place for the logged-in user
+exports.addVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    user.visitedPlaces.push(parsed.value);
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Visited place added successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Update an existing visited place
+exports.updateVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    place.name = parsed.value.name;
+    place.latitude = parsed.value.latitude;
+    place.longitude = parsed.value.longitude;
+    place.visitedAt = parsed.value.visitedAt;
+    place.notes = parsed.value.notes;
+
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place updated successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Delete a visited place
+exports.deleteVisitedPlace = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    user.visitedPlaces.pull({ _id: req.params.placeId });
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place removed successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -204,6 +369,124 @@ exports.updateProfile = async (req, res) => {
   }
 };
 
+
+// Get logged-in user's visited places (sorted chronologically)
+exports.getMyVisitedPlaces = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('visitedPlaces');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited places retrieved successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces || [])
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Add a visited place for the logged-in user
+exports.addVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    user.visitedPlaces.push(parsed.value);
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Visited place added successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Update an existing visited place
+exports.updateVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    place.name = parsed.value.name;
+    place.latitude = parsed.value.latitude;
+    place.longitude = parsed.value.longitude;
+    place.visitedAt = parsed.value.visitedAt;
+    place.notes = parsed.value.notes;
+
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place updated successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Delete a visited place
+exports.deleteVisitedPlace = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    user.visitedPlaces.pull({ _id: req.params.placeId });
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place removed successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 // Follow/Unfollow user
 exports.followUnfollowUser = async (req, res) => {
   try {
@@ -288,6 +571,124 @@ exports.followUnfollowUser = async (req, res) => {
   }
 };
 
+
+// Get logged-in user's visited places (sorted chronologically)
+exports.getMyVisitedPlaces = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('visitedPlaces');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited places retrieved successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces || [])
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Add a visited place for the logged-in user
+exports.addVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    user.visitedPlaces.push(parsed.value);
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Visited place added successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Update an existing visited place
+exports.updateVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    place.name = parsed.value.name;
+    place.latitude = parsed.value.latitude;
+    place.longitude = parsed.value.longitude;
+    place.visitedAt = parsed.value.visitedAt;
+    place.notes = parsed.value.notes;
+
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place updated successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Delete a visited place
+exports.deleteVisitedPlace = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    user.visitedPlaces.pull({ _id: req.params.placeId });
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place removed successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 // Search users
 exports.searchUsers = async (req, res) => {
   try {
@@ -326,6 +727,124 @@ exports.searchUsers = async (req, res) => {
   }
 };
 
+
+// Get logged-in user's visited places (sorted chronologically)
+exports.getMyVisitedPlaces = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('visitedPlaces');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited places retrieved successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces || [])
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Add a visited place for the logged-in user
+exports.addVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    user.visitedPlaces.push(parsed.value);
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Visited place added successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Update an existing visited place
+exports.updateVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    place.name = parsed.value.name;
+    place.latitude = parsed.value.latitude;
+    place.longitude = parsed.value.longitude;
+    place.visitedAt = parsed.value.visitedAt;
+    place.notes = parsed.value.notes;
+
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place updated successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Delete a visited place
+exports.deleteVisitedPlace = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    user.visitedPlaces.pull({ _id: req.params.placeId });
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place removed successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 // Get followers
 exports.getFollowers = async (req, res) => {
   try {
@@ -356,6 +875,124 @@ exports.getFollowers = async (req, res) => {
   }
 };
 
+
+// Get logged-in user's visited places (sorted chronologically)
+exports.getMyVisitedPlaces = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('visitedPlaces');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited places retrieved successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces || [])
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Add a visited place for the logged-in user
+exports.addVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    user.visitedPlaces.push(parsed.value);
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Visited place added successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Update an existing visited place
+exports.updateVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    place.name = parsed.value.name;
+    place.latitude = parsed.value.latitude;
+    place.longitude = parsed.value.longitude;
+    place.visitedAt = parsed.value.visitedAt;
+    place.notes = parsed.value.notes;
+
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place updated successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Delete a visited place
+exports.deleteVisitedPlace = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    user.visitedPlaces.pull({ _id: req.params.placeId });
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place removed successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 // Get following
 exports.getFollowing = async (req, res) => {
   try {
@@ -383,6 +1020,124 @@ exports.getFollowing = async (req, res) => {
       success: false,
       message: error.message
     });
+  }
+};
+
+
+// Get logged-in user's visited places (sorted chronologically)
+exports.getMyVisitedPlaces = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('visitedPlaces');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited places retrieved successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces || [])
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Add a visited place for the logged-in user
+exports.addVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    user.visitedPlaces.push(parsed.value);
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Visited place added successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Update an existing visited place
+exports.updateVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    place.name = parsed.value.name;
+    place.latitude = parsed.value.latitude;
+    place.longitude = parsed.value.longitude;
+    place.visitedAt = parsed.value.visitedAt;
+    place.notes = parsed.value.notes;
+
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place updated successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Delete a visited place
+exports.deleteVisitedPlace = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    user.visitedPlaces.pull({ _id: req.params.placeId });
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place removed successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -433,6 +1188,124 @@ exports.changePassword = async (req, res) => {
   }
 };
 
+
+// Get logged-in user's visited places (sorted chronologically)
+exports.getMyVisitedPlaces = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('visitedPlaces');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited places retrieved successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces || [])
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Add a visited place for the logged-in user
+exports.addVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    user.visitedPlaces.push(parsed.value);
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Visited place added successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Update an existing visited place
+exports.updateVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    place.name = parsed.value.name;
+    place.latitude = parsed.value.latitude;
+    place.longitude = parsed.value.longitude;
+    place.visitedAt = parsed.value.visitedAt;
+    place.notes = parsed.value.notes;
+
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place updated successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Delete a visited place
+exports.deleteVisitedPlace = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    user.visitedPlaces.pull({ _id: req.params.placeId });
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place removed successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 // Update Account Privacy / Settings
 exports.updateAccountSettings = async (req, res) => {
   try {
@@ -456,6 +1329,124 @@ exports.updateAccountSettings = async (req, res) => {
       success: false,
       message: error.message
     });
+  }
+};
+
+
+// Get logged-in user's visited places (sorted chronologically)
+exports.getMyVisitedPlaces = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('visitedPlaces');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited places retrieved successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces || [])
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Add a visited place for the logged-in user
+exports.addVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    user.visitedPlaces.push(parsed.value);
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Visited place added successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Update an existing visited place
+exports.updateVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    place.name = parsed.value.name;
+    place.latitude = parsed.value.latitude;
+    place.longitude = parsed.value.longitude;
+    place.visitedAt = parsed.value.visitedAt;
+    place.notes = parsed.value.notes;
+
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place updated successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Delete a visited place
+exports.deleteVisitedPlace = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    user.visitedPlaces.pull({ _id: req.params.placeId });
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place removed successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -562,5 +1553,122 @@ exports.deleteAccount = async (req, res) => {
       success: false,
       message: error.message
     });
+  }
+};
+
+// Get logged-in user's visited places (sorted chronologically)
+exports.getMyVisitedPlaces = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('visitedPlaces');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited places retrieved successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces || [])
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Add a visited place for the logged-in user
+exports.addVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    user.visitedPlaces.push(parsed.value);
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Visited place added successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Update an existing visited place
+exports.updateVisitedPlace = async (req, res) => {
+  try {
+    const parsed = parseVisitedPlaceInput(req.body);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    place.name = parsed.value.name;
+    place.latitude = parsed.value.latitude;
+    place.longitude = parsed.value.longitude;
+    place.visitedAt = parsed.value.visitedAt;
+    place.notes = parsed.value.notes;
+
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place updated successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Delete a visited place
+exports.deleteVisitedPlace = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const place = user.visitedPlaces.id(req.params.placeId);
+    if (!place) {
+      return res.status(404).json({ success: false, message: 'Visited place not found' });
+    }
+
+    user.visitedPlaces.pull({ _id: req.params.placeId });
+    user.visitedPlaces = sortVisitedPlaces(user.visitedPlaces);
+    await user.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'Visited place removed successfully',
+      data: {
+        visitedPlaces: sortVisitedPlaces(user.visitedPlaces)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
 };
