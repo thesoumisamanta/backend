@@ -3,6 +3,7 @@ const Post = require('../models/post.js');
 const Notification = require('../models/notification.js');
 const { uploadImage, deleteFile } = require('../utils/cloudinary');
 const { createNotification } = require('../utils/notificationHelper');
+const { getStoryStatusMap, attachStoryStatusToUsers } = require('../utils/storyStatusHelper');
 
 // Get user profile
 exports.getUserProfile = async (req, res) => {
@@ -70,6 +71,12 @@ exports.getUserProfile = async (req, res) => {
       }));
     }
 
+    const storyStatusMap = await getStoryStatusMap([user._id], req.user.id);
+    const storyStatus = storyStatusMap[user._id.toString()] || {
+      hasActiveStory: false,
+      hasUnviewedStory: false
+    };
+
     res.status(200).json({
       success: true,
       message: 'User profile retrieved successfully',
@@ -77,6 +84,8 @@ exports.getUserProfile = async (req, res) => {
         user,
         isFollowing,
         isFollowedBy,
+        hasActiveStory: storyStatus.hasActiveStory,
+        hasUnviewedStory: storyStatus.hasUnviewedStory,
         areasVisitedCount,
         mutualFollowersCount,
         mutualFollowers
@@ -300,11 +309,13 @@ exports.searchUsers = async (req, res) => {
       .select('username fullName profilePicture accountType isVerified')
       .limit(20);
 
+    const usersWithStoryStatus = await attachStoryStatusToUsers(users, req.user.id);
+
     res.status(200).json({
       success: true,
       message: 'Users retrieved successfully',
       data: {
-        users
+        users: usersWithStoryStatus
       }
     });
   } catch (error) {
@@ -328,11 +339,13 @@ exports.getFollowers = async (req, res) => {
       });
     }
 
+    const followersWithStoryStatus = await attachStoryStatusToUsers(user.followers, req.user.id);
+
     res.status(200).json({
       success: true,
       message: 'Followers retrieved successfully',
       data: {
-        followers: user.followers
+        followers: followersWithStoryStatus
       }
     });
   } catch (error) {
@@ -356,11 +369,13 @@ exports.getFollowing = async (req, res) => {
       });
     }
 
+    const followingWithStoryStatus = await attachStoryStatusToUsers(user.following, req.user.id);
+
     res.status(200).json({
       success: true,
       message: 'Following users retrieved successfully',
       data: {
-        following: user.following
+        following: followingWithStoryStatus
       }
     });
   } catch (error) {

@@ -4,6 +4,7 @@ const Notification = require('../models/notification.js');
 const { uploadImage, uploadVideo, deleteFile } = require('../utils/cloudinary');
 const { sendMulticastNotification } = require('../config/firebase');
 const { createNotification } = require('../utils/notificationHelper');
+const { getStoryStatusMap } = require('../utils/storyStatusHelper');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Create post
@@ -136,6 +137,30 @@ const formatPost = (postDoc, currentUserId) => {
   };
 };
 
+const formatPostsWithStoryStatus = async (postDocs, currentUserId) => {
+  const formatted = postDocs.map(p => formatPost(p, currentUserId));
+  const authorIds = formatted
+    .map(p => (p.user && (p.user._id || p.user.id)) ? (p.user._id || p.user.id).toString() : '')
+    .filter(Boolean);
+
+  if (authorIds.length === 0) return formatted;
+
+  const statusMap = await getStoryStatusMap(authorIds, currentUserId);
+  return formatted.map(p => {
+    if (!p.user || typeof p.user !== 'object') return p;
+    const uid = (p.user._id || p.user.id || '').toString();
+    const status = statusMap[uid] || { hasActiveStory: false, hasUnviewedStory: false };
+    return {
+      ...p,
+      user: {
+        ...p.user,
+        hasActiveStory: status.hasActiveStory,
+        hasUnviewedStory: status.hasUnviewedStory
+      }
+    };
+  });
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Get feed (posts from following users)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -157,12 +182,13 @@ exports.getFeed = async (req, res) => {
       .limit(limit);
 
     const total = await Post.countDocuments(filter);
+    const postsWithStories = await formatPostsWithStoryStatus(posts, req.user._id);
 
     res.status(200).json({
       success: true,
       message: 'Feed posts retrieved successfully',
       data: {
-        posts: posts.map(p => formatPost(p, req.user._id)),
+        posts: postsWithStories,
         currentPage: page,
         totalPages: Math.ceil(total / limit),
         totalPosts: total
@@ -188,10 +214,12 @@ exports.getTrendingPosts = async (req, res) => {
       .sort({ likesCount: -1, createdAt: -1 })
       .limit(5);
 
+    const trendingPostsWithStories = await formatPostsWithStoryStatus(posts, req.user._id);
+
     res.status(200).json({
       success: true,
       message: 'Trending posts retrieved successfully',
-      data: { posts: posts.map(p => formatPost(p, req.user._id)) }
+      data: { posts: trendingPostsWithStories }
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -208,6 +236,28 @@ exports.getUserPosts = async (req, res) => {
     const skip = (page - 1) * limit;
     const postType = req.query.postType;
 
+    const targetUser = await User.findById(req.params.userId).select('isPrivate followers');
+    if (!targetUser) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const viewerId = req.user.id;
+    const isOwner = targetUser._id.toString() === viewerId;
+    const isFollower = targetUser.followers.some(f => f.toString() === viewerId);
+
+    if (targetUser.isPrivate && !isOwner && !isFollower) {
+      return res.status(200).json({
+        success: true,
+        message: 'User posts retrieved successfully',
+        data: {
+          posts: [],
+          currentPage: page,
+          totalPages: 0,
+          totalPosts: 0
+        }
+      });
+    }
+
     const query = { user: req.params.userId };
     if (postType) query.postType = postType;
 
@@ -218,12 +268,13 @@ exports.getUserPosts = async (req, res) => {
       .limit(limit);
 
     const total = await Post.countDocuments(query);
+    const userPostsWithStories = await formatPostsWithStoryStatus(posts, req.user._id);
 
     res.status(200).json({
       success: true,
       message: 'User posts retrieved successfully',
       data: {
-        posts: posts.map(p => formatPost(p, req.user._id)),
+        posts: userPostsWithStories,
         currentPage: page,
         totalPages: Math.ceil(total / limit),
         totalPosts: total
@@ -249,7 +300,7 @@ exports.getPost = async (req, res) => {
     post.viewsCount += 1;
     await post.save();
 
-    const formattedPost = formatPost(post, req.user._id);
+    const [formattedPost] = await formatPostsWithStoryStatus([post], req.user._id);
 
     res.status(200).json({
       success: true,

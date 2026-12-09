@@ -129,6 +129,28 @@ exports.getFollowingStories = async (req, res) => {
 // Get user stories
 exports.getUserStories = async (req, res) => {
   try {
+    const targetUser = await User.findById(req.params.userId).select('isPrivate followers');
+    if (!targetUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found'
+      });
+    }
+
+    const viewerId = req.user.id;
+    const isOwner = targetUser._id.toString() === viewerId;
+    const isFollower = targetUser.followers.some(f => f.toString() === viewerId);
+
+    if (targetUser.isPrivate && !isOwner && !isFollower) {
+      return res.status(200).json({
+        success: true,
+        message: 'User stories retrieved successfully',
+        data: {
+          stories: []
+        }
+      });
+    }
+
     const stories = await Story.find({
       user: req.params.userId,
       expiresAt: { $gt: new Date() }
@@ -141,10 +163,14 @@ exports.getUserStories = async (req, res) => {
       const nonOwnerViewers = story.viewers.filter(
         v => v.user && v.user.toString() !== ownerId
       );
+      const hasViewed = story.viewers.some(
+        v => v.user && v.user.toString() === viewerId
+      );
       return {
         ...story.toObject(),
         viewers: nonOwnerViewers,
-        viewsCount: nonOwnerViewers.length
+        viewsCount: nonOwnerViewers.length,
+        hasViewed
       };
     });
 
@@ -472,6 +498,28 @@ exports.createHighlight = async (req, res) => {
 // Get public highlights for a user profile
 exports.getUserHighlights = async (req, res) => {
   try {
+    const targetUser = await User.findById(req.params.userId).select('isPrivate followers');
+    if (!targetUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found'
+      });
+    }
+
+    const viewerId = req.user.id;
+    const isOwner = targetUser._id.toString() === viewerId;
+    const isFollower = targetUser.followers.some(f => f.toString() === viewerId);
+
+    if (targetUser.isPrivate && !isOwner && !isFollower) {
+      return res.status(200).json({
+        success: true,
+        message: 'Highlights retrieved successfully',
+        data: {
+          highlights: []
+        }
+      });
+    }
+
     const highlights = await Highlight.find({ user: req.params.userId })
       .populate('stories')
       .populate('user', 'username fullName profilePicture accountType isVerified')
